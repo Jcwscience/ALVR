@@ -67,15 +67,53 @@ static void open_drm_fd()
 {
     static drmModeResPtr (*real_drmModeGetResources)(int fd) = nullptr;
     LOAD_FN(drmModeGetResources);
-    for(auto cardCandidate : std::filesystem::directory_iterator("/dev/dri")) {
-        if(cardCandidate.path().filename().string().rfind("card", 0) == 0) {
-            LOG("cardCandidateFound: file=%s", cardCandidate.path().c_str());
-            drm_fd = open(cardCandidate.path().c_str(), O_RDONLY);
-            auto res = real_drmModeGetResources(drm_fd);
-            if (res && res->count_connectors) {
-                drm_connector_id = res->connectors[0];
+    static decltype(&drmModeFreeResources) real_drmModeFreeResources = nullptr;
+    static decltype(&drmModeGetConnector) real_drmModeGetConnector = nullptr;
+    static decltype(&drmModeFreeConnector) real_drmModeFreeConnector = nullptr;
+    LOAD_FN(drmModeFreeResources);
+    LOAD_FN(drmModeGetConnector);
+    LOAD_FN(drmModeFreeConnector);
+
+    // Directory order can put an unused GPU first. Prefer a connected display,
+    // retaining the first available connector for headless systems.
+    for (const auto& card : std::filesystem::directory_iterator("/dev/dri")) {
+        if (card.path().filename().string().rfind("card", 0) != 0) {
+            continue;
+        }
+        int fd = open(card.path().c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            continue;
+        }
+        auto res = real_drmModeGetResources(fd);
+        if (!res) {
+            close(fd);
+            continue;
+        }
+        int connected = -1;
+        for (int i = 0; i < res->count_connectors; ++i) {
+            auto connector = real_drmModeGetConnector(fd, res->connectors[i]);
+            if (!connector) {
+                continue;
+            }
+            bool active = connector->connection == DRM_MODE_CONNECTED;
+            real_drmModeFreeConnector(connector);
+            if (active) {
+                connected = res->connectors[i];
                 break;
             }
+        }
+        if (connected != -1 || (drm_fd == -1 && res->count_connectors > 0)) {
+            if (drm_fd != -1) {
+                close(drm_fd);
+            }
+            drm_fd = fd;
+            drm_connector_id = connected != -1 ? connected : res->connectors[0];
+        } else {
+            close(fd);
+        }
+        real_drmModeFreeResources(res);
+        if (connected != -1) {
+            break;
         }
     }
     LOG("DRM: fd=%d, connector_id=%d", drm_fd, drm_connector_id);

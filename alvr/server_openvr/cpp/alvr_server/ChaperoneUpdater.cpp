@@ -1,3 +1,4 @@
+#include <cstring>
 #include "ALVR-common/packet_types.h"
 #include "Logger.h"
 #include "bindings.h"
@@ -15,6 +16,9 @@ using namespace alvr_chaperone;
 std::mutex chaperone_mutex;
 
 bool isOpenvrInit = false;
+#ifdef __linux__
+static bool compositorReady = false;
+#endif
 
 void InitOpenvrClient() {
     Debug("InitOpenvrClient");
@@ -49,6 +53,9 @@ void ShutdownOpenvrClient() {
     }
 
     isOpenvrInit = false;
+#ifdef __linux__
+    compositorReady = false;
+#endif
     vr::VR_Shutdown();
 #endif
 }
@@ -100,11 +107,14 @@ void _SetChaperoneArea(float areaWidth, float areaHeight) {
 }
 
 #ifdef __linux__
+// Asking for VRCompositor during driver startup can time out and leave the
+// interface unavailable for the entire session. Wait for a presented frame.
+
 std::unique_ptr<vr::HmdMatrix34_t> GetInvZeroPose() {
     Debug("GetInvZeroPose");
 
     std::unique_lock<std::mutex> lock(chaperone_mutex);
-    if (!isOpenvrInit) {
+    if (!isOpenvrInit || !compositorReady) {
         return nullptr;
     }
     auto mat = std::make_unique<vr::HmdMatrix34_t>();
@@ -120,5 +130,37 @@ std::unique_ptr<vr::HmdMatrix34_t> GetInvZeroPose() {
         vr::VRChaperoneSetup()->GetWorkingSeatedZeroPoseToRawTrackingPose(mat.get());
     }
     return mat;
+}
+
+// SteamVR builds without render-thread symbols cannot provide a pose via
+// the Vulkan layer. Query the compositor from our background OpenVR client.
+void ResolveCompositorHeadPose(float (&matrix)[3][4]) {
+    std::unique_lock<std::mutex> lock(chaperone_mutex, std::try_to_lock);
+    if (!lock || !isOpenvrInit) {
+        return;
+    }
+    compositorReady = true;
+    // Preserve the Vulkan layer's pose when available.
+    if (matrix[0][0] != 0 || matrix[0][1] != 0 || matrix[0][2] != 0) {
+        return;
+    }
+    auto compositor = vr::VRCompositor();
+    if (!compositor) {
+        return;
+    }
+    vr::TrackedDevicePose_t pose {};
+    vr::TrackedDevicePose_t gamePose {};
+    auto err = compositor->GetLastPoseForTrackedDeviceIndex(
+        vr::k_unTrackedDeviceIndex_Hmd, &pose, &gamePose
+    );
+    if (err != vr::VRCompositorError_None || !pose.bPoseIsValid) {
+        vr::Compositor_FrameTiming timing {};
+        timing.m_nSize = sizeof(timing);
+        if (!compositor->GetFrameTiming(&timing) || !timing.m_HmdPose.bPoseIsValid) {
+            return;
+        }
+        pose = timing.m_HmdPose;
+    }
+    std::memcpy(matrix, pose.mDeviceToAbsoluteTracking.m, sizeof(matrix));
 }
 #endif

@@ -40,11 +40,21 @@ void PoseHistory::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion moti
 }
 
 std::optional<PoseHistory::TrackingHistoryFrame>
-PoseHistory::GetBestPoseMatch(const vr::HmdMatrix34_t& pose) const {
+PoseHistory::GetBestPoseMatch(const vr::HmdMatrix34_t& pose, uint64_t afterNs) const {
     std::unique_lock<std::mutex> lock(m_mutex);
     float minDiff = 100000;
-    auto minIt = m_poseBuffer.begin();
-    for (auto it = m_poseBuffer.begin(); it != m_poseBuffer.end(); ++it) {
+    auto minIt = m_poseBuffer.rend();
+    // Prefer the newest sample on ties. Linux may supply a missing or stale
+    // compositor pose, so restrict matches to recent, unsent tracking samples.
+    for (auto it = m_poseBuffer.rbegin(); it != m_poseBuffer.rend(); ++it) {
+#ifdef __linux__
+        if (it->targetTimestampNs <= afterNs) {
+            continue;
+        }
+        if (m_poseBuffer.back().targetTimestampNs > it->targetTimestampNs + 25000000) {
+            break;
+        }
+#endif
         float distance = 0;
         // Rotation matrix composes a part of ViewMatrix of TrackingInfo.
         // Be carefull of transpose.
@@ -60,7 +70,13 @@ PoseHistory::GetBestPoseMatch(const vr::HmdMatrix34_t& pose) const {
             minDiff = distance;
         }
     }
-    if (minIt != m_poseBuffer.end()) {
+    if (minIt != m_poseBuffer.rend()) {
+#ifdef __linux__
+        // A zero matrix from a failed Vulkan pose lookup is not a rotation.
+        if (minDiff > 0.01f) {
+            return m_poseBuffer.back();
+        }
+#endif
         return *minIt;
     }
 

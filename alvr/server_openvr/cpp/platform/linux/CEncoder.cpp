@@ -1,6 +1,7 @@
 #include "CEncoder.h"
 
 #include <chrono>
+#include <cstring>
 #include <exception>
 #include <fstream>
 #include <iostream>
@@ -28,6 +29,8 @@
 extern "C" {
 #include <libavutil/avutil.h>
 }
+
+void ResolveCompositorHeadPose(float (&matrix)[3][4]);
 
 CEncoder::CEncoder(std::shared_ptr<PoseHistory> poseHistory)
     : m_poseHistory(poseHistory) { }
@@ -222,16 +225,23 @@ void CEncoder::Run() {
         bool valid_timestamps = true;
 
         fprintf(stderr, "CEncoder starting to read present packets");
+        uint64_t lastPoseNs = 0;
         present_packet frame_info;
         while (not m_exiting) {
             read_latest(client, (char*)&frame_info, sizeof(frame_info), m_exiting);
 
             encode_pipeline->SetParams(GetDynamicEncoderParams());
 
-            auto pose = m_poseHistory->GetBestPoseMatch((const vr::HmdMatrix34_t&)frame_info.pose);
+            vr::HmdMatrix34_t renderPose {};
+            static_assert(sizeof(frame_info.pose) == sizeof(renderPose));
+            std::memcpy(&renderPose, &frame_info.pose, sizeof(renderPose));
+            ResolveCompositorHeadPose(renderPose.m);
+            auto pose = m_poseHistory->GetBestPoseMatch(renderPose, lastPoseNs);
             if (!pose) {
                 continue;
             }
+
+            lastPoseNs = pose->targetTimestampNs;
 
             if (m_captureFrame) {
                 m_captureFrame = false;
@@ -251,8 +261,6 @@ void CEncoder::Run() {
             }
 
             encode_pipeline->PushFrame(pose->targetTimestampNs, m_scheduler.CheckIDRInsertion());
-
-            static_assert(sizeof(frame_info.pose) == sizeof(vr::HmdMatrix34_t&));
 
             alvr::FramePacket packet;
             if (!encode_pipeline->GetEncoded(packet)) {
